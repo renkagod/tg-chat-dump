@@ -1,11 +1,12 @@
 """Edits and deletions since the last run, from the change log Telegram keeps for a channel or supergroup."""
 
+import json
 import logging
 from dataclasses import dataclass, field
 
 from telethon import errors, functions, types
 
-from .store import mark_deleted, person, save_users, set_pinned, stored_ids, to_row, upsert
+from .store import mark_deleted, person, reactions_of, save_users, set_pinned, stored_ids, to_row, upsert
 
 log = logging.getLogger("dump")
 
@@ -77,3 +78,33 @@ async def apply_changes(client, entity, db, found, forum, options, when, upto):
         marked += mark_deleted(db, [i for i, m in zip(part, got, strict=True) if m is None], when)
     set_pinned(db, found.pinned)
     return marked
+
+
+async def refresh_reactions(client, entity, db, since, upto, topics=None):
+    """Bring the reaction counts of the saved messages written from `since` on up to date. Returns how many changed.
+
+    The change log has no reactions, so where it spares downloading recent messages again, their counts are
+    asked for apart, a hundred messages a request. Only messages saved by earlier runs, ids up to `upto`.
+    """
+    where, params = "date >= ? AND id <= ? AND deleted_at IS NULL", [since, upto]
+    if topics:
+        where += f" AND topic_id IN ({','.join('?' * len(topics))})"
+        params += list(topics)
+    saved = dict(db.execute(f"SELECT id, reactions FROM messages WHERE {where} ORDER BY id", params).fetchall())
+    ids, changed = list(saved), 0
+    for i in range(0, len(ids), IDS_PER_REQUEST):
+        try:
+            answer = await client(functions.messages.GetMessagesReactionsRequest(entity, ids[i : i + IDS_PER_REQUEST]))
+        except errors.RPCError as e:
+            log.warning(f"Cannot ask for the reactions of recent messages: {e}")
+            break
+        for u in getattr(answer, "updates", ()):
+            if not isinstance(u, types.UpdateMessageReactions) or u.msg_id not in saved:
+                continue
+            counts = reactions_of(u)
+            now = json.dumps(counts, ensure_ascii=False) if counts else None
+            if now != saved[u.msg_id]:
+                db.execute("UPDATE messages SET reactions = ? WHERE id = ?", (now, u.msg_id))
+                changed += 1
+    db.commit()
+    return changed

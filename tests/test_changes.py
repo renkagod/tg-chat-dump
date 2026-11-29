@@ -365,6 +365,7 @@ class Telegram:
         self.downloads = []  # (photo or document id, the data centre asked), in the order asked for
         self.looked_up = 0  # how many messages were asked for by id
         self.unlisted = set()  # ids that the list of a topic leaves out
+        self.reactions_asked = []  # the ids of each request for reaction counts
 
     def listed(self, topic):
         """The messages a forum topic lists: all of the chat for no topic, and never the topic's first one."""
@@ -437,6 +438,16 @@ class Telegram:
                 for i in request.document_id
                 if i in self.emoji
             ]
+        if isinstance(request, functions.messages.GetMessagesReactionsRequest):
+            assert len(request.id) <= changes.IDS_PER_REQUEST
+            self.reactions_asked.append(list(request.id))
+            peer, none = types.PeerChannel(self.entity.id), types.MessageReactions(results=[])
+            found = [
+                types.UpdateMessageReactions(peer, i, self.messages[i].reactions or none)
+                for i in request.id
+                if i in self.messages
+            ]
+            return types.Updates(updates=found, users=[], chats=[], date=DATE, seq=0)
         assert isinstance(request, functions.updates.GetChannelDifferenceRequest)
         self.asked.append(request.pts)
         return too_long(self.pts) if self.too_long else difference(self.pts, self.log)
@@ -485,6 +496,32 @@ def ago(id, days, text=None, **kw):
     """A message written that many days before the test runs: the check counts back from the last run."""
     when = datetime.datetime.now(datetime.UTC).replace(microsecond=0) - datetime.timedelta(days=days)
     return msg(id, text or f"m{id}", date=when, **kw)
+
+
+def likes(n):
+    return types.MessageReactions(results=[types.ReactionCount(types.ReactionEmoji("👍"), n)])
+
+
+def test_with_a_full_log_the_reactions_of_the_last_days_are_asked_for(home):
+    tg = Telegram([ago(1, 30, reactions=likes(1)), ago(2, 1, reactions=likes(1)), ago(3, 1, reactions=likes(2))])
+    run(tg, options={"meta"})
+    assert tg.reactions_asked == []  # nothing was saved before the first run
+    tg.messages[1].reactions = likes(5)  # too old to be looked at
+    tg.messages[2].reactions = likes(3)
+    tg.messages[3].reactions = None  # all taken back
+    tg.messages[4] = ago(4, 0)
+    stats = run(tg, options={"meta"})
+    assert tg.asked == [100] and tg.reactions_asked == [[2, 3]]  # the new message came with its counts
+    assert stats["new"] == 1
+    db = sqlite3.connect(home / "7.sqlite")
+    saved = db.execute("SELECT id, reactions FROM messages ORDER BY id").fetchall()
+    db.close()
+    assert saved == [(1, '{"👍": 1}'), (2, '{"👍": 3}'), (3, None), (4, None)]
+    txt = (home / "out" / "7_Club" / "messages.txt").read_text(encoding="utf-8")
+    assert "👍 3" in txt and "👍 2" not in txt  # the export follows
+    tg.reactions_asked.clear()
+    run(tg)  # without the counts nothing is asked
+    assert tg.reactions_asked == []
 
 
 def test_without_a_log_the_last_days_are_downloaded_again(home):

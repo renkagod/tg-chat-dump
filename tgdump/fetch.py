@@ -16,7 +16,7 @@ from telethon.tl.functions.users import GetUsersRequest
 from telethon.tl.types import Channel, InputUserSelf, PeerChannel
 
 from .accounts import account_name, resolve
-from .changes import Changes, apply_changes, channel_changes
+from .changes import Changes, apply_changes, channel_changes, refresh_reactions
 from .chatinfo import add_photo, chat_info, fetch_bios, fetch_topics, pinned_ids, refresh_users
 from .config import DATA
 from .export import export_db, write_about
@@ -34,6 +34,7 @@ from .store import (
     plan_full,
     plan_topics,
     range_work_left,
+    read_counts,
     recheck_from,
     recheck_topics,
     refetch,
@@ -555,7 +556,13 @@ async def dump_chat(
         if check:
             stats["phase"] = "checking"
             # with the export-mode client where there is one: the plain one is rate limited after a few requests
-            job.marked += await apply_changes(*pairs[0], db, seen, forum, options, now, newest[1] if newest else 0)
+            upto = newest[1] if newest else 0
+            job.marked += await apply_changes(*pairs[0], db, seen, forum, options, now, upto)
+            if seen.complete and last and "reactions" in read_counts(options):
+                # the log spared downloading the recent messages again, but it does not carry reactions
+                since = datetime.datetime.fromisoformat(last) - datetime.timedelta(days=recheck)
+                if n := await refresh_reactions(plain[0], entity, db, iso(since), upto, topics):
+                    log.info(f"Reactions changed on recent messages: {n}")
             if not again or not topics:  # --refetch of some topics says nothing about the rest of the chat
                 if seen.pts or pts_now:
                     set_state(db, "pts", seen.pts or pts_now)

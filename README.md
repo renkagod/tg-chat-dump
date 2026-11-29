@@ -147,6 +147,7 @@ A repeat run does more than fetch the new messages: it brings the saved ones in 
 - A channel or supergroup has a log of changes on Telegram's side, and the run reads it from where the last run stopped. The log lists every edit and deletion in the chat, however old the message, and reading it takes a few requests: a day of a busy group, with thousands of new messages, is read in about ten seconds. It works for a public channel you have not joined too.
 - The log is not endless: it holds about the last 100,000 changes, new messages included. That is years of a quiet channel and several days of a group with thousands of messages a day. A private chat or a small group has none. In these cases the messages written from two days before the last run on are downloaded again and compared with the saved ones; two days is how long Telegram lets a member edit a message. `--recheck 7` goes a week back instead, `--recheck 0` turns the whole check off.
 - `--refetch` compares the whole chat.
+- Reactions are not in the log. With `meta` or `who` on, a run that read the log also asks for the reaction counts of the messages from those same days before the last run, a hundred messages a request; reactions put or taken back on older messages come with `--refetch`. Counts that are gone, all the reactions taken back, are gone from the dump too, and so are the names of who put them.
 
 Only what a run saw can be kept: a text replaced before the first dump, or written and replaced between two runs, is not known. The date of a deletion is the day the run found the message missing. A filtered dump is not checked on its own; one made from the saved whole chat gets the edits and deletions with it.
 
@@ -297,7 +298,7 @@ A 450,000-message group takes about 4 minutes with two accounts and `takeout`. E
 
 | Extra | Adds | Grows with |
 |---|---|---|
-| `meta`, `markdown` | nothing: it comes with the messages | |
+| `meta`, `markdown` | nothing: it comes with the messages. A repeat run that read Telegram's change log asks `meta` for the reactions of the last days apart: a request per 100 messages | messages of the last days |
 | `csv` | ~0.4 s per 100,000 messages | messages |
 | `html` | ~0.6 s per 100,000 messages | messages |
 | `tdesktop` | ~3 s per 100,000 messages, on every run that finds something new | messages |
