@@ -234,10 +234,18 @@ async def download_files(pairs, db, out, limits, when, stats, topics=None, threa
         loaded += 1
         weight += size
 
-    async def some(k, part):
-        """One request's worth of messages with account k; the ones it cannot see are set aside."""
+    async def drain(running, upto=0):
+        """Wait until no more than `upto` of these downloads are left; a download that failed fails here."""
+        while len(running) > upto:
+            finished, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+            running.difference_update(finished)
+            for t in finished:
+                t.result()
+
+    async def some(k, part, gate, running):
+        """Start the downloads of one request's worth of messages with account k, `workers` at a time with
+        the account's other ones; the messages it cannot see are set aside."""
         client, entity = pairs[k]
-        gate = asyncio.Semaphore(workers)
 
         async def one(m, topic):
             nonlocal done
@@ -247,23 +255,32 @@ async def download_files(pairs, db, out, limits, when, stats, topics=None, threa
             stats["files"] = (done, total, weight)
 
         got = await client.get_messages(entity, ids=[mid for mid, _, _ in part])
-        jobs = []
         for item, m in zip(part, got, strict=True):
             if m is None:
                 missed[k].append(item)
             else:
-                jobs.append(one(m, item[1]))
-        await all_or_none(jobs)
+                running.add(asyncio.create_task(one(m, item[1])))
 
-    async def account(k):
-        while batches:
-            part = batches.popleft()
-            try:
-                await some(k, part)
-            except errors.RPCError as e:
-                log.warning(f"Files: an account stopped downloading: {e}")
-                batches.append(part)  # for the other accounts, or the next run
-                return
+    async def account(k, parts):
+        """Download what `parts` hands out with account k. The next messages are asked for as soon as a
+        place is free, so a large file does not hold up the others, and a file is still fetched shortly
+        after its message was shown."""
+        gate, running = asyncio.Semaphore(workers), set()
+        try:
+            while parts:
+                await drain(running, workers - 1)  # a free place
+                part = parts.popleft()
+                try:
+                    await some(k, part, gate, running)
+                except errors.RPCError as e:
+                    log.warning(f"Files: an account stopped downloading: {e}")
+                    parts.append(part)  # for the other accounts, or the next run
+                    break
+            await drain(running)
+        finally:
+            for t in running:
+                t.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
 
     async def report():
         while True:
@@ -272,7 +289,7 @@ async def download_files(pairs, db, out, limits, when, stats, topics=None, threa
 
     progress = asyncio.create_task(report())
     try:
-        await all_or_none(account(k) for k in range(len(pairs)))
+        await all_or_none(account(k, batches) for k in range(len(pairs)))
         # what an account could not see is passed on to the next one, until every account has been asked:
         # one of them may have joined the chat earlier
         for _ in pairs[1:]:
@@ -280,9 +297,8 @@ async def download_files(pairs, db, out, limits, when, stats, topics=None, threa
             for items in missed:
                 items.clear()
             for k, items in enumerate(passed, 1):
-                for n in range(0, len(items), PER_REQUEST):
-                    with contextlib.suppress(errors.RPCError):
-                        await some(k % len(pairs), items[n : n + PER_REQUEST])
+                parts = collections.deque(items[n : n + PER_REQUEST] for n in range(0, len(items), PER_REQUEST))
+                await account(k % len(pairs), parts)
         for items in missed:
             for mid, _, _ in items:
                 note(mid)  # gone from Telegram

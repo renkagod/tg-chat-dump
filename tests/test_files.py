@@ -341,8 +341,36 @@ def test_a_dropped_connection_stops_every_account(tmp_path, monkeypatch):
 
     async def go():
         with pytest.raises(ConnectionError):
-            await download_files([(slow, slow.entity), (broken, broken.entity)], db, tmp_path / "out", limits, NOW, {})
+            pairs = [(slow, slow.entity), (broken, broken.entity)]
+            await download_files(pairs, db, tmp_path / "out", limits, NOW, {}, workers=1)
         return sorted(left)
 
     assert len(asyncio.run(go())) == 1  # the other account's download is stopped, not left running
     db.close()
+
+
+def test_a_large_file_does_not_hold_up_the_next_messages(tmp_path, monkeypatch):
+    monkeypatch.setattr("tgdump.files.PER_REQUEST", 2)  # the newest first: 4 and 3, then 2 and 1
+    tg, order, rest = club_with_files(), [], asyncio.Event()
+    plain = tg.iter_download
+
+    def download(file, dc_id=None, file_size=None):
+        async def chunks():
+            if file.id == 504:
+                await asyncio.wait_for(rest.wait(), 5)  # a large one: the next request's files come first
+            async for c in plain(file, dc_id, file_size):
+                yield c
+            order.append(file.id)
+            if file.id == 501:
+                rest.set()
+
+        return chunks()
+
+    tg.iter_download = download
+    db = open_db(tmp_path / "7.sqlite")
+    plan_full(db, 1, 5)
+    save(db, "range:0", [to_row(m, forum=False) for m in club_with_files().messages.values()], done=True)
+    limits = Limits(frozenset({"photo", None, "voice", "sticker"}), 0)
+    loaded = asyncio.run(download_files([(tg, tg.entity)], db, tmp_path / "out", limits, NOW, {}, workers=2))
+    db.close()
+    assert loaded == 4 and order == [503, 502, 501, 504]
