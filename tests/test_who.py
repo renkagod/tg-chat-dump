@@ -173,6 +173,36 @@ def test_a_message_is_asked_about_again_only_when_its_counts_change(home):
     assert [r["name"] for r in line["reacted"]] == ["News", "Bob"]  # the export follows
 
 
+def test_reactions_and_votes_all_taken_back_leave_neither_counts_nor_names(home):
+    tg = club()
+    run(tg, options=WHO | {"meta"})
+    tg.messages[3].reactions = None
+    tg.messages[4].media = poll("Pizza", "Sushi", voters=(0, 0))
+    for i in (3, 4):
+        tg.messages[i].edit_date = LATER
+    tg.log = [types.UpdateEditChannelMessage(tg.messages[i], pts=100 + i, pts_count=1) for i in (3, 4)]
+    tg.pts = 104
+    run(tg, options={"meta"})  # the counts are read, nobody is asked
+    assert table(home, "SELECT id, reactions IS NULL FROM messages WHERE id IN (1, 3)") == [(1, 0), (3, 1)]
+    assert table(home, "SELECT DISTINCT id FROM reacted") == [(1,)]
+    assert table(home, "SELECT id FROM voted") == []
+    assert table(home, "SELECT id, what FROM asked ORDER BY id") == [(1, "reactions")]
+    lines = [json.loads(ln) for ln in (home / OUT / "messages.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert "reactions" not in lines[2] and "reacted" not in lines[2] and "voted" not in lines[3]
+
+
+def test_a_run_that_does_not_read_the_counts_keeps_them(home):
+    tg = club()
+    run(tg, options=WHO)
+    tg.messages[3].reactions = None
+    tg.messages[3].edit_date = LATER
+    tg.log = [types.UpdateEditChannelMessage(tg.messages[3], pts=101, pts_count=1)]
+    tg.pts = 101
+    run(tg, options=frozenset())
+    assert table(home, "SELECT reactions FROM messages WHERE id = 3") == [('{"🔥": 1}',)]
+    assert table(home, "SELECT user_id FROM reacted WHERE id = 3") == [(-1000000000030,)]
+
+
 def test_long_lists_come_in_pages_and_a_wait_is_sat_out(home, monkeypatch):
     slept, real = [], asyncio.sleep
 

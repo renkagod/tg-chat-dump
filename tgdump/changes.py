@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 from telethon import errors, functions, types
 
-from .store import UPSERT, mark_deleted, person, save_users, set_pinned, stored_ids, to_row
+from .store import mark_deleted, person, save_users, set_pinned, stored_ids, to_row, upsert
 
 log = logging.getLogger("dump")
 
@@ -72,7 +72,7 @@ async def apply_changes(client, entity, db, found, forum, options, when, upto):
     for i in range(0, len(ids), IDS_PER_REQUEST):
         part = ids[i : i + IDS_PER_REQUEST]
         got = await client.get_messages(entity, ids=part)
-        db.executemany(UPSERT, [to_row(m, forum, options) for m in got if m is not None])
+        db.executemany(upsert(options), [to_row(m, forum, options) for m in got if m is not None])
         save_users(db, [person(m.sender, m.sender_id) for m in got if m is not None and m.sender is not None], when)
         marked += mark_deleted(db, [i for i, m in zip(part, got, strict=True) if m is None], when)
     set_pinned(db, found.pinned)

@@ -1,5 +1,6 @@
 """SQLite storage: the message table, Telegram message -> row, and download planning."""
 
+import functools
 import json
 import sqlite3
 
@@ -102,6 +103,20 @@ WHEN new.edit_date IS NOT NULL AND new.edit_date IS NOT old.edit_date AND new.te
 BEGIN
   INSERT INTO edits SELECT old.id, COALESCE(old.edit_date, old.date), old.text, old.text_md, new.edit_date
   WHERE NOT EXISTS (SELECT 1 FROM edits WHERE id = old.id AND date = COALESCE(old.edit_date, old.date));
+END;
+-- who reacted or voted no longer holds once Telegram shows no reactions or no votes: all were taken back
+CREATE TRIGGER IF NOT EXISTS drop_reacted AFTER UPDATE OF reactions ON messages
+WHEN new.reactions IS NULL AND old.reactions IS NOT NULL
+BEGIN
+  DELETE FROM reacted WHERE id = old.id;
+  DELETE FROM asked WHERE id = old.id AND what = 'reactions';
+END;
+CREATE TRIGGER IF NOT EXISTS drop_voted AFTER UPDATE OF extra ON messages
+WHEN json_extract(old.extra, '$.poll.total_voters') > 0
+  AND json_extract(new.extra, '$.poll.total_voters') = 0
+BEGIN
+  DELETE FROM voted WHERE id = old.id;
+  DELETE FROM asked WHERE id = old.id AND what = 'votes';
 END;
 CREATE TRIGGER IF NOT EXISTS note_change AFTER UPDATE ON messages
 WHEN {" OR ".join(f"new.{n} IS NOT old.{n}" for n, _ in COLUMNS[1:])}
@@ -285,12 +300,21 @@ def to_row(m, forum, options=frozenset()):
     )
 
 
-def _on_conflict(c):
+def read_counts(options):
+    """The count columns a run with these options reads from Telegram, NULL included when a message has none."""
+    meta, who = "meta" in options, "who" in options
+    return {"views", "forwards", "replies", "reactions"} if meta else {"reactions"} if who else set()
+
+
+def _on_conflict(c, counted):
     """How a message saved again (a resumed range, --refetch) updates its row without losing what was there.
 
     Counts and Markdown come only with their options, so a run without them keeps the earlier values;
-    Markdown only while the text stays the same.
+    Markdown only while the text stays the same. A count this run read replaces the earlier one even when
+    it is gone, e.g. all the reactions were taken back.
     """
+    if c in counted:
+        return f"{c}=excluded.{c}"
     if c in ("views", "forwards", "replies", "reactions", "extra"):
         return f"{c}=COALESCE(excluded.{c}, {c})"
     if c == "text_md":
@@ -298,23 +322,31 @@ def _on_conflict(c):
     return f"{c}=excluded.{c}"
 
 
-UPSERT = (
-    f"INSERT INTO messages({','.join(COLUMN_NAMES)}) VALUES({','.join('?' * len(COLUMNS))}) "
-    f"ON CONFLICT(id) DO UPDATE SET {', '.join(_on_conflict(c) for c in COLUMN_NAMES[1:])}"
-)
+@functools.cache
+def _upsert(counted):
+    return (
+        f"INSERT INTO messages({','.join(COLUMN_NAMES)}) VALUES({','.join('?' * len(COLUMNS))}) "
+        f"ON CONFLICT(id) DO UPDATE SET {', '.join(_on_conflict(c, counted) for c in COLUMN_NAMES[1:])}"
+    )
 
 
-def save(db, key, rows, done=False, gone=None):
+def upsert(options=frozenset()):
+    """The statement that saves rows made by to_row with these options."""
+    return _upsert(frozenset(read_counts(options)))
+
+
+def save(db, key, rows, done=False, gone=None, options=frozenset()):
     """Store a task's next messages, newest first, and move its cursor down to them.
 
-    gone=(first id, timestamp) also marks as deleted the saved messages that Telegram left out of the span
-    these rows cover: it lists a span whole, so a message missing there is gone. Ids below the first one are
-    not judged, the account may just not see that far back. Returns how many messages were marked.
+    options are those the rows were made with. gone=(first id, timestamp) also marks as deleted the saved
+    messages that Telegram left out of the span these rows cover: it lists a span whole, so a message missing
+    there is gone. Ids below the first one are not judged, the account may just not see that far back.
+    Returns how many messages were marked.
     """
     topic, lo, cursor = db.execute("SELECT topic, lo, cursor FROM tasks WHERE key=?", (key,)).fetchone()
     ids = [r[0] for r in rows]
     if rows:
-        db.executemany(UPSERT, rows)
+        db.executemany(upsert(options), rows)
         db.execute("UPDATE tasks SET cursor=? WHERE key=?", (min(ids), key))
     marked = 0
     if gone and (rows or done):

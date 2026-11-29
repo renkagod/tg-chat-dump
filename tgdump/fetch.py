@@ -79,11 +79,11 @@ async def run_task(client, entity, job, progress, key):
             people[m.sender_id] = person(m.sender, m.sender_id)
         if len(rows) >= BATCH_SIZE:
             save_users(job.db, people.values(), job.when)
-            job.marked += save(job.db, key, rows, gone=gone)
+            job.marked += save(job.db, key, rows, gone=gone, options=job.options)
             progress["n"] += len(rows)
             rows, people = [], {}
     save_users(job.db, people.values(), job.when)
-    job.marked += save(job.db, key, rows, done=True, gone=gone)
+    job.marked += save(job.db, key, rows, done=True, gone=gone, options=job.options)
     progress["n"] += len(rows)
     progress["left"] -= 1
 
