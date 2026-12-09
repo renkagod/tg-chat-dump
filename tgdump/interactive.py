@@ -218,16 +218,21 @@ def schedule_text():
         when = schedule.current()
     except OSError:  # no Task Scheduler or cron to ask
         return "not available on this system"
-    return f"{when}, all the chats dumped before" if when else "off"
+    if not when:
+        return "off"
+    return f"{when}, {', '.join(when.chats) if when.chats else 'all the chats dumped before'}"
 
 
 async def change_schedule():
-    hint = "When to update all the dumped chats: 04:30 (every day at that time), hourly, 6h, or off; Enter keeps it > "
-    answer = (await ask(hint)).lower()
+    hint = (
+        "When to update the dumped chats: 04:30 (every day at that time), hourly, 6h, or off; chats after the time "
+        "update only those (04:30 @somegroup); Enter keeps it > "
+    )
+    answer = (await ask(hint)).split()
     if not answer:
         return
     try:
-        schedule.apply(answer)
+        schedule.apply(answer[0], chats=answer[1:])
     except (ValueError, OSError) as e:
         print(paint(str(e), "yellow"))
 

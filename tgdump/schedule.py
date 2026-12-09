@@ -1,13 +1,14 @@
-"""A schedule for --update-all, kept by the system itself: Task Scheduler on Windows, cron elsewhere."""
+"""A schedule for --update-all, or for some chats only, kept by the system itself: Task Scheduler on Windows,
+cron elsewhere. The chats are kept in the scheduled command itself, after a "--", so nothing else has to agree."""
 
 import os
 import re
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, unescape
 
 NAME = "tg-chat-dump update"  # the task in Task Scheduler
 MARK = "# tg-chat-dump update"  # the end of our line in the crontab
@@ -59,11 +60,12 @@ REPEAT = """
 
 @dataclass(frozen=True)
 class When:
-    """Every day at hour:minute, or every `every` hours on that minute."""
+    """Every day at hour:minute, or every `every` hours on that minute; for these chats, or all the dumped ones."""
 
     hour: int = 0
     minute: int = 0
     every: int | None = None
+    chats: tuple[str, ...] = ()
 
     def __str__(self):
         if self.every:
@@ -84,12 +86,29 @@ def parse_when(text):
     raise ValueError(f"cannot read the time {text!r}; use 04:30 for every day at that time, hourly, or 6h, up to 12h")
 
 
-def command():
+def command(chats=()):
     """What the system runs: this very installation, by its own interpreter, with nothing on the screen."""
     exe = sys.executable
     if sys.platform == "win32" and (silent := Path(exe).with_name("pythonw.exe")).is_file():
         exe = str(silent)  # python.exe would flash a console window on every run
-    return [exe, "-m", "tgdump", "--update-all"]
+    # named chats are dumped as on the command line, which only fetches what is new; "--" lets an id like -100...
+    # through as a chat, and is where the chats are found again when the schedule is shown
+    return [exe, "-m", "tgdump", "--", *chats] if chats else [exe, "-m", "tgdump", "--update-all"]
+
+
+def check_chats(chats):
+    chats = tuple(c.strip() for c in chats)
+    for chat in chats:
+        if not chat or any(ch.isspace() or ch in "\"'" for ch in chat):
+            raise ValueError(f"cannot schedule the chat {chat!r}; name it by id, @username or t.me link")
+    return chats
+
+
+def chats_after(arguments):
+    """The chats at the end of a scheduled command; none for --update-all."""
+    arguments = arguments.strip()
+    _, dash, chats = arguments.rpartition(" -- ")  # chats have no spaces, so the last " -- " is ours
+    return tuple(c.strip("\"'") for c in chats.split()) if dash and not arguments.endswith("--update-all") else ()
 
 
 def cron_line(when, run):
@@ -104,11 +123,12 @@ def quote(text):
 
 def cron_when(line):
     minute, hours = line.split()[:2]
+    chats = chats_after(line.rstrip().removesuffix(MARK))
     if hours == "*":
-        return When(minute=int(minute), every=1)
+        return When(minute=int(minute), every=1, chats=chats)
     if hours.startswith("*/"):
-        return When(minute=int(minute), every=int(hours[2:]))
-    return When(int(hours), int(minute))
+        return When(minute=int(minute), every=int(hours[2:]), chats=chats)
+    return When(int(hours), int(minute), chats=chats)
 
 
 def task_xml(when, run):
@@ -134,9 +154,11 @@ def task_xml(when, run):
 def task_when(xml):
     start = re.search(r"<StartBoundary>[^T<]*T(\d\d):(\d\d)", xml)
     every = re.search(r"<Interval>PT(\d+)H</Interval>", xml)
+    arguments = re.search(r"<Arguments>([^<]*)</Arguments>", xml)
     if not start:
         return None
-    return When(int(start[1]), int(start[2]), int(every[1]) if every else None)
+    chats = chats_after(unescape(arguments[1])) if arguments else ()
+    return When(int(start[1]), int(start[2]), int(every[1]) if every else None, chats)
 
 
 def call(args, text=None, run=subprocess.run):
@@ -174,7 +196,7 @@ def schedule(when, run=subprocess.run):
         # from a file: the command line of schtasks can say neither "catch up on a missed run" nor "no window"
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "task.xml"
-            path.write_text(task_xml(when, command()), encoding="utf-16")
+            path.write_text(task_xml(when, command(when.chats)), encoding="utf-16")
             done = call(["schtasks", "/Create", "/TN", NAME, "/XML", str(path), "/F"], run=run)
         if done.returncode:
             why = done.stderr.strip() or done.stdout.strip() or "no reason given"
@@ -186,24 +208,30 @@ def schedule(when, run=subprocess.run):
     listed = call(["crontab", "-l"], run=run)
     lines = listed.stdout.splitlines() if listed.returncode == 0 else []  # no crontab yet is an error to crontab -l
     kept = [ln for ln in lines if not ln.rstrip().endswith(MARK)]
-    done = call(["crontab", "-"], "\n".join([*kept, cron_line(when, command())]) + "\n", run=run)
+    done = call(["crontab", "-"], "\n".join([*kept, cron_line(when, command(when.chats))]) + "\n", run=run)
     if done.returncode:
         raise OSError(done.stderr.strip() or "crontab refused the new table")
 
 
-def apply(text, run=subprocess.run, write=print):
-    """What --schedule does: set the schedule, show it (no value), or take it away (off)."""
+def which(chats):
+    return f"The chats {', '.join(chats)}" if chats else "All dumped chats"
+
+
+def apply(text, run=subprocess.run, write=print, chats=()):
+    """What --schedule does: set the schedule, for some chats or all of them; show it (no value); or take it away."""
     try:
         text = text.strip().lower() if text else text
+        if chats and text in ("off", "none", "no", None, "", "show"):
+            raise ValueError("chats go with a time: --schedule 04:30 @somegroup -1001234567890")
         if text in ("off", "none", "no"):
             write("The schedule is removed." if remove(run) else "There was no schedule.")
         elif text in (None, "", "show"):
             now = current(run)
-            write(f"All dumped chats are updated {now}." if now else "No schedule is set.")
+            write(f"{which(now.chats)} are updated {now}." if now else "No schedule is set.")
         else:
-            when = parse_when(text)
+            when = replace(parse_when(text), chats=check_chats(chats))
             schedule(when, run)
-            write(f"All dumped chats will be updated {when}: {subprocess.list2cmdline(command())}")
+            write(f"{which(when.chats)} will be updated {when}: {subprocess.list2cmdline(command(when.chats))}")
             write("Turn it off with --schedule off.")
     except FileNotFoundError as e:
         tool = "Task Scheduler (schtasks)" if sys.platform == "win32" else "cron (crontab)"

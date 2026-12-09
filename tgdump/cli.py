@@ -66,7 +66,8 @@ def parse_args():
         const="show",
         metavar="WHEN",
         help="have the system run --update-all on its own: 04:30 for every day at that time, hourly, or 6h for "
-        "every six hours; off removes the schedule, and without a value it is shown",
+        "every six hours; with chats named, only those are updated; off removes the schedule, and without a "
+        "value it is shown",
     )
     p.add_argument(
         "--topics",
@@ -210,7 +211,7 @@ async def main():
         return
     if a.schedule is not None:
         try:
-            set_schedule(a.schedule)
+            set_schedule(a.schedule, chats=a.named)  # not TG_CHAT from .env: no chats named is all of them
         except (ValueError, OSError) as e:
             raise SystemExit(f"--schedule: {e}") from None
         return

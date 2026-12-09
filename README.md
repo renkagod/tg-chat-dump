@@ -88,6 +88,7 @@ tg-chat-dump @somegroup --since 30d --type links   # filters: dates, author, typ
 tg-chat-dump @somegroup --with meta,files      # with extras
 tg-chat-dump --search "pizza cutter"           # look through everything you dumped, offline
 tg-chat-dump --schedule 04:30                  # update everything daily, by the system's scheduler
+tg-chat-dump --schedule 04:30 @somegroup       # the same for only the chats named
 tg-chat-dump --login acc2                      # add another account for more speed
 ```
 
