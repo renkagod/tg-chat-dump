@@ -1,14 +1,18 @@
 """A schedule for --update-all, or for some chats only, kept by the system itself: Task Scheduler on Windows,
 cron elsewhere. The chats are kept in the scheduled command itself, after a "--", so nothing else has to agree."""
 
+import contextlib
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from xml.sax.saxutils import escape, unescape
+
+from .config import DATA
 
 NAME = "tg-chat-dump update"  # the task in Task Scheduler
 MARK = "# tg-chat-dump update"  # the end of our line in the crontab
@@ -215,11 +219,42 @@ def schedule(when, run=subprocess.run):
         raise OSError(done.stderr.strip() or "crontab refused the new table")
 
 
-def which(chats):
-    return f"The chats {', '.join(chats)}" if chats else "All dumped chats"
+def title(chat):
+    """The title a dump in data/ keeps for the chat, by id, @username or t.me link; None for one not dumped."""
+    ref = chat.strip()
+    if ref.lstrip("-").isdigit():  # -100 marks a channel or supergroup in Telegram's full form of the id
+        wanted = ref.removeprefix("-100") if ref.startswith("-100") else ref.lstrip("-")
+        paths = [DATA / f"{wanted}.sqlite"]
+    else:
+        wanted = ref.rstrip("/").rsplit("/", 1)[-1].lstrip("@").casefold()
+        paths = sorted(p for p in DATA.glob("*.sqlite") if p.stem.isdigit())
+    for path in paths:
+        if not path.is_file():
+            continue
+        with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(path)) as db:
+            keys = dict(db.execute("SELECT key, value FROM chat WHERE key IN ('title', 'username')"))
+            if path.stem == wanted or (keys.get("username") or "").casefold() == wanted:
+                return keys.get("title") or None
+    return None
 
 
-def apply(text, run=subprocess.run, write=print, chats=()):
+def told(when, chats, will):
+    """The schedule as a reader takes it in: when, then the chats one to a line with the titles of their dumps."""
+    verb = "will update" if will else "updates"
+    if not chats:
+        return [f"{str(when).capitalize()} the system {verb} all the dumped chats."]
+    width = max(len(c) for c in chats)
+    lines = [f"{str(when).capitalize()} the system {verb} {len(chats)} chat{'s' if len(chats) > 1 else ''}:"]
+    return lines + [f"  {c:<{width}}  {title(c) or '(not dumped yet)'}" for c in chats]
+
+
+def shown(line):
+    """Print a line even where the output cannot take an emoji of a chat's title, as a file in a legacy code page."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(line.encode(encoding, "replace").decode(encoding))
+
+
+def apply(text, run=subprocess.run, write=shown, chats=()):
     """What --schedule does: set the schedule, for some chats or all of them; show it (no value); or take it away."""
     try:
         text = text.strip().lower() if text else text
@@ -229,11 +264,15 @@ def apply(text, run=subprocess.run, write=print, chats=()):
             write("The schedule is removed." if remove(run) else "There was no schedule.")
         elif text in (None, "", "show"):
             now = current(run)
-            write(f"{which(now.chats)} are updated {now}." if now else "No schedule is set.")
+            for line in told(now, now.chats, will=False) if now else ["No schedule is set."]:
+                write(line)
         else:
             when = replace(parse_when(text), chats=check_chats(chats))
             schedule(when, run)
-            write(f"{which(when.chats)} will be updated {when}: {subprocess.list2cmdline(command(when.chats))}")
+            for line in told(when, when.chats, will=True):
+                write(line)
+            run_by = command(when.chats)[:3] + ([] if when.chats else ["--update-all"])
+            write(f"Run by: {subprocess.list2cmdline(run_by)}{' -- <the chats>' if when.chats else ''}")
             write("Turn it off with --schedule off.")
     except FileNotFoundError as e:
         tool = "Task Scheduler (schtasks)" if sys.platform == "win32" else "cron (crontab)"

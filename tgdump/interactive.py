@@ -220,7 +220,8 @@ def schedule_text():
         return "not available on this system"
     if not when:
         return "off"
-    return f"{when}, {', '.join(when.chats) if when.chats else 'all the chats dumped before'}"
+    n = len(when.chats)
+    return f"{when}, {f'{n} chat' + 's' * (n > 1) if n else 'all the chats dumped before'}"
 
 
 async def change_schedule():

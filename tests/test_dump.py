@@ -715,5 +715,5 @@ def test_several_dumps_can_be_picked_at_once():
 
 def test_file_links_keep_letters_outside_ascii_on_windows(monkeypatch, tmp_path):
     monkeypatch.setattr(style.sys, "platform", "win32")
-    uri = style.file_uri(tmp_path / "1_OverSecure_Чат 50%" / "index.html")
-    assert uri.startswith("file:///") and uri.endswith("/1_OverSecure_Чат%2050%25/index.html")
+    uri = style.file_uri(tmp_path / "1_Садовый_Чат 50%" / "index.html")
+    assert uri.startswith("file:///") and uri.endswith("/1_Садовый_Чат%2050%25/index.html")

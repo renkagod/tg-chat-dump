@@ -1,5 +1,8 @@
 """--schedule: the system runs --update-all on its own, by Task Scheduler on Windows and cron elsewhere."""
 
+import contextlib
+import io
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -52,6 +55,14 @@ class Tasks:
         return done()
 
 
+@pytest.fixture(autouse=True)
+def data(monkeypatch, tmp_path):
+    """A data folder of the test's own, where the titles of the scheduled chats are looked up."""
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(schedule, "DATA", tmp_path / "data")
+    return tmp_path / "data"
+
+
 @pytest.fixture
 def linux(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
@@ -74,7 +85,7 @@ def windows(monkeypatch, tmp_path):
 def said(text, run):
     lines = []
     schedule.apply(text, run, lines.append)
-    return " ".join(lines)
+    return "\n".join(lines)
 
 
 def test_times_are_read():
@@ -93,13 +104,18 @@ def test_times_are_read():
 def test_cron_gets_a_line_and_keeps_the_others(linux):
     cron = Cron("MAILTO=ann\n15 3 * * * backup --all\n")
     assert said(None, cron) == "No schedule is set."
-    assert "every day at 04:30" in said("04:30", cron)
-    ours = f"30 4 * * * /home/ann/.local/pipx/venvs/tg-chat-dump/bin/python -m tgdump --update-all {MARK}"
+    python = "/home/ann/.local/pipx/venvs/tg-chat-dump/bin/python"
+    assert said("04:30", cron) == (
+        "Every day at 04:30 the system will update all the dumped chats.\n"
+        f"Run by: {python} -m tgdump --update-all\n"
+        "Turn it off with --schedule off."
+    )
+    ours = f"30 4 * * * {python} -m tgdump --update-all {MARK}"
     assert cron.table == f"MAILTO=ann\n15 3 * * * backup --all\n{ours}\n"
-    assert said("show", cron) == "All dumped chats are updated every day at 04:30."
+    assert said("show", cron) == "Every day at 04:30 the system updates all the dumped chats."
     said("6h", cron)  # a new time replaces the old one
     assert cron.table.count(MARK) == 1 and "\n0 */6 * * * /home" in cron.table
-    assert said("show", cron) == "All dumped chats are updated every 6 hours."
+    assert said("show", cron) == "Every 6 hours the system updates all the dumped chats."
     said("hourly", cron)
     assert "\n0 * * * * /home" in cron.table and schedule.current(cron) == When(every=1)
     assert said("off", cron) == "The schedule is removed." and cron.table == "MAILTO=ann\n15 3 * * * backup --all\n"
@@ -119,14 +135,14 @@ def test_cron_with_no_table_yet_and_a_home_of_its_own(linux, monkeypatch):
 def test_windows_gets_a_task_that_catches_up_and_shows_no_window(windows):
     tasks = Tasks()
     assert said(None, tasks) == "No schedule is set."
-    assert "every day at 04:30" in said("04:30", tasks)
+    assert said("04:30", tasks).startswith("Every day at 04:30 the system will update all the dumped chats.")
     assert "<StartBoundary>2026-01-01T04:30:00</StartBoundary>" in tasks.xml and "<Repetition>" not in tasks.xml
     assert "<StartWhenAvailable>true</StartWhenAvailable>" in tasks.xml
     assert "<UserId>DESK\\ann</UserId>" in tasks.xml and "<LogonType>InteractiveToken</LogonType>" in tasks.xml
     ElementTree.fromstring(tasks.xml.split("?>", 1)[1])  # it is XML at all
     assert f"<Command>{windows / 'pythonw.exe'}</Command>" in tasks.xml
     assert "<Arguments>-m tgdump --update-all</Arguments>" in tasks.xml
-    assert said("show", tasks) == "All dumped chats are updated every day at 04:30."
+    assert said("show", tasks) == "Every day at 04:30 the system updates all the dumped chats."
     said("6h", tasks)
     assert "<Interval>PT6H</Interval>" in tasks.xml and schedule.current(tasks) == When(every=6)
     assert said("off", tasks) == "The schedule is removed." and said("off", tasks) == "There was no schedule."
@@ -153,26 +169,48 @@ def test_the_home_reaches_the_scheduled_run(tmp_path):
 def chosen(text, run, *chats):
     lines = []
     schedule.apply(text, run, lines.append, chats=chats)
-    return " ".join(lines)
+    return "\n".join(lines)
 
 
-def test_cron_can_update_only_some_chats(linux):
+def dumped(data, chat_id, **chat):
+    """A dump in data/ as far as the schedule reads it: the chat's own details."""
+    with contextlib.closing(sqlite3.connect(data / f"{chat_id}.sqlite")) as db, db:
+        db.execute("CREATE TABLE chat (key TEXT PRIMARY KEY, value TEXT)")
+        db.executemany("INSERT INTO chat VALUES (?, ?)", chat.items())
+
+
+def test_cron_can_update_only_some_chats(linux, data):
+    dumped(data, 1234567890, title="Garden club")
+    dumped(data, 42, title="Some group", username="SomeGroup")
     cron = Cron("15 3 * * * backup --all\n")
-    assert "The chats @somegroup, -1001234567890 will be updated every day at 04:30" in chosen(
-        "04:30", cron, "@somegroup", " -1001234567890 "
-    )
     python = "/home/ann/.local/pipx/venvs/tg-chat-dump/bin/python"
-    ours = f"30 4 * * * {python} -m tgdump -- @somegroup -1001234567890 {MARK}"
+    assert chosen("04:30", cron, "@somegroup", " -1001234567890 ", "@new") == (
+        "Every day at 04:30 the system will update 3 chats:\n"
+        "  @somegroup      Some group\n"
+        "  -1001234567890  Garden club\n"
+        "  @new            (not dumped yet)\n"
+        f"Run by: {python} -m tgdump -- <the chats>\n"
+        "Turn it off with --schedule off."
+    )
+    ours = f"30 4 * * * {python} -m tgdump -- @somegroup -1001234567890 @new {MARK}"
     assert cron.table == f"15 3 * * * backup --all\n{ours}\n"
-    assert schedule.current(cron) == When(4, 30, chats=("@somegroup", "-1001234567890"))
-    assert said("show", cron) == "The chats @somegroup, -1001234567890 are updated every day at 04:30."
+    assert schedule.current(cron) == When(4, 30, chats=("@somegroup", "-1001234567890", "@new"))
+    assert said("show", cron).startswith("Every day at 04:30 the system updates 3 chats:\n  @somegroup      Some")
     said("6h", cron)  # a time with no chats is all of them again, in place of the old line
     assert cron.table.count(MARK) == 1 and "--update-all" in cron.table and schedule.current(cron) == When(every=6)
 
 
+def test_a_title_the_output_cannot_take_does_not_stop_the_command(monkeypatch):
+    out = io.TextIOWrapper(io.BytesIO(), encoding="cp1251", newline="\n")  # a file in a Windows code page
+    monkeypatch.setattr(sys, "stdout", out)
+    schedule.shown("  -1001234567890  Пешие походы 🚶")
+    out.flush()
+    assert out.buffer.getvalue().decode("cp1251") == "  -1001234567890  Пешие походы ?\n"
+
+
 def test_a_cron_line_set_before_chats_could_be_named_is_still_read(linux):
     cron = Cron(f"30 4 * * * TG_HOME='/data/a -- b' /usr/bin/python -m tgdump --update-all {MARK}\n")
-    assert schedule.current(cron) == When(4, 30) and said(None, cron).startswith("All dumped chats")
+    assert schedule.current(cron) == When(4, 30) and said(None, cron).endswith("all the dumped chats.")
 
 
 def test_windows_task_can_update_only_some_chats(windows, monkeypatch):
@@ -186,7 +224,7 @@ def test_windows_task_can_update_only_some_chats(windows, monkeypatch):
     monkeypatch.setenv("TG_HOME", r"D:\My dumps & more")
     chosen("hourly", tasks, "@other")
     assert '"D:\\My dumps &amp; more" -- @other</Arguments>' in tasks.xml
-    assert said("show", tasks) == "The chats @other are updated every hour."
+    assert said("show", tasks) == "Every hour the system updates 1 chat:\n  @other  (not dumped yet)"
 
 
 def test_chats_go_only_with_a_time_and_by_a_name_that_fits_one_word(linux):
