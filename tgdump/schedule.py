@@ -15,7 +15,7 @@ MARK = "# tg-chat-dump update"  # the end of our line in the crontab
 TASK = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>tg-chat-dump: fetch the new messages of every chat dumped before</Description>
+    <Description>tg-chat-dump: fetch the new messages of {what}</Description>
   </RegistrationInfo>
   <Triggers>
     <CalendarTrigger>{repeat}
@@ -141,7 +141,9 @@ def task_xml(when, run):
     # the task belongs to the one who sets it, and runs while they are logged in: no password is asked or kept
     name = "\\".join(filter(None, (os.getenv("USERDOMAIN"), os.getenv("USERNAME"))))
     user = f"\n      <UserId>{escape(name)}</UserId>" if os.getenv("USERNAME") else ""
+    what = f"the chats {', '.join(when.chats)}" if when.chats else "every chat dumped before"
     return TASK.format(
+        what=escape(what),
         repeat=repeat,
         user=user,
         hour=when.hour,

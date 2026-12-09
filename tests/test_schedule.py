@@ -180,6 +180,9 @@ def test_windows_task_can_update_only_some_chats(windows, monkeypatch):
     chosen("04:30", tasks, "@somegroup", "https://t.me/+AbC_d-1", "-1001234567890")
     assert "<Arguments>-m tgdump -- @somegroup https://t.me/+AbC_d-1 -1001234567890</Arguments>" in tasks.xml
     assert schedule.current(tasks).chats == ("@somegroup", "https://t.me/+AbC_d-1", "-1001234567890")
+    assert "of the chats @somegroup, https://t.me/+AbC_d-1, -1001234567890</Description>" in tasks.xml
+    chosen("04:30", tasks)
+    assert "of every chat dumped before</Description>" in tasks.xml
     monkeypatch.setenv("TG_HOME", r"D:\My dumps & more")
     chosen("hourly", tasks, "@other")
     assert '"D:\\My dumps &amp; more" -- @other</Arguments>' in tasks.xml
