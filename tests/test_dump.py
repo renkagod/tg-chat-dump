@@ -182,6 +182,12 @@ def test_parse_options_rejects_unknown_names_and_drops_retired_ones():
         config.parse_options("meta,videos")
 
 
+def test_parse_proxy_decodes_percent_encoded_login_and_password():
+    proxy = config.parse_proxy("socks5://us%3Aer:p%40ss@127.0.0.1:1080")
+    assert (proxy["username"], proxy["password"], proxy["port"]) == ("us:er", "p@ss", 1080)
+    assert config.parse_proxy("http://127.0.0.1:8080")["password"] is None
+
+
 # --- filters
 
 

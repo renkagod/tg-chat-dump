@@ -3,7 +3,7 @@
 import os
 import re
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from dotenv import load_dotenv
 
@@ -105,7 +105,11 @@ def save_options(options):
 
 
 def parse_proxy(url):
-    """socks5://user:pass@host:port -> Telethon proxy dict."""
+    """socks5://user:pass@host:port -> Telethon proxy dict.
+
+    A login or password with @, : or / in it is written percent-encoded in the URL (p%40ss for p@ss);
+    urlparse leaves it encoded, so it is decoded here before Telethon sends it to the proxy.
+    """
     if not url:
         return None
     u = urlparse(url)
@@ -113,7 +117,7 @@ def parse_proxy(url):
         "proxy_type": u.scheme,
         "addr": u.hostname,
         "port": u.port,
-        "username": u.username,
-        "password": u.password,
+        "username": unquote(u.username) if u.username else None,
+        "password": unquote(u.password) if u.password else None,
         "rdns": True,
     }
