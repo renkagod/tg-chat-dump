@@ -15,6 +15,10 @@ Telegram's per-account rate limit sets the ceiling: about 6,000 messages/min wit
 
 The flood waits along the way cost nothing. Telegram lets an account through at a fixed average rate and sends it to wait once it is ahead, so the waits only give back what the bursts before them took. The same 450,000-message group took 3m 53s as it is, with 30 waits of 10–14 seconds, and just as long with the requests paced to stay under the limit, 10 a second per account, when only 2 waits were left.
 
+## Repeat runs
+
+A repeat run adds the new messages to the end of the text files. An edit or a deletion makes it write them again, but only from the message before the change: the files keep where every thousandth message starts. An edit of a recent message in a 490,000-message group costs 0.1 seconds instead of the 9 of writing it all; one 100,000 messages from the start, 7. Several chats in one run overlap: a chat's files are written while the next one downloads. Nine chats with about 500 new messages between them took half a minute, nearly all of it waiting on Telegram.
+
 ## What the extras add
 
 A 450,000-message group takes about 4 minutes with two accounts and `takeout`. Each [extra](extras.md) adds roughly this:

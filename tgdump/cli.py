@@ -13,7 +13,7 @@ from . import interactive
 from .accounts import Busy, find_account, login, make_client, open_accounts, resolve
 from .config import DATA, OPTIONS, ensure_api_keys, load_settings, parse_options, save_settings
 from .export import export_db
-from .fetch import RECHECK_DAYS, Takeouts, dump_chat, saved_dumps
+from .fetch import RECHECK_DAYS, Later, Takeouts, dump_chat, saved_dumps
 from .files import DEFAULT_SIZE, DEFAULT_TYPES, TYPES, file_limits
 from .imports import import_result
 from .schedule import apply as set_schedule
@@ -174,24 +174,26 @@ async def update_all(clients, workers, options, takeouts, again=False, recheck=R
         else:
             listed[c] = {d.entity.id: d.entity for d in found}
     failed = []
-    for chat_id, _, _ in dumps:
-        entity = next((chats[chat_id] for chats in listed.values() if chat_id in chats), None)
-        target = utils.get_peer(entity) if entity else chat_id
-        try:
-            await dump_chat(
-                clients,
-                target,
-                workers=workers,
-                options=options,
-                takeouts=takeouts,
-                again=again,
-                recheck=recheck,
-                files=files,
-                seen={c: chats.get(chat_id) for c, chats in listed.items()},
-            )
-        except (ValueError, errors.RPCError) as e:
-            log.warning(f"Cannot update {chat_id}: {e}")
-            failed.append(chat_id)
+    async with Later() as later:  # a chat's files are written while the next one downloads
+        for chat_id, _, _ in dumps:
+            entity = next((chats[chat_id] for chats in listed.values() if chat_id in chats), None)
+            target = utils.get_peer(entity) if entity else chat_id
+            try:
+                await dump_chat(
+                    clients,
+                    target,
+                    workers=workers,
+                    options=options,
+                    takeouts=takeouts,
+                    again=again,
+                    recheck=recheck,
+                    files=files,
+                    seen={c: chats.get(chat_id) for c, chats in listed.items()},
+                    later=later,
+                )
+            except (ValueError, errors.RPCError) as e:
+                log.warning(f"Cannot update {chat_id}: {e}")
+                failed.append(chat_id)
     log.info(f"Updated {len(dumps) - len(failed)} of {len(dumps)} chats")
     if failed:
         raise SystemExit(1)

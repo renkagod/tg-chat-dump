@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import json
 import sqlite3
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -305,6 +306,40 @@ def test_repeat_export_rewrites_only_the_topics_that_changed(db, tmp_path):
     assert "(edited 2026-05-13 06:43:53): A" in (out / "10" / "messages.txt").read_text(encoding="utf-8")
     assert kept.read_text(encoding="utf-8").splitlines()[1:] == ["a line of my own", "[2026-05-13 06:38:53] #22 ?: c"]
     assert db.execute("SELECT COUNT(*) FROM changed").fetchone()[0] == 0
+
+
+FILES = ("messages.jsonl", "messages.txt", "messages.csv")
+
+
+def test_a_change_rewrites_the_files_from_the_nearest_saved_place_on(db, tmp_path, monkeypatch):
+    monkeypatch.setattr("tgdump.export.OFFSET_EVERY", 2)  # places at #1, #3, #5, #7
+    csv = frozenset({"csv"})
+    save(db, "k", rows(*(msg(i, f"m{i}") for i in range(1, 8))))
+    out = export(db, 5, "Chat", out_root=tmp_path / "a", formats=csv)
+    jsonl = out / "messages.jsonl"
+    # the same length, so the places still hold: what comes before the cut is left as it is
+    jsonl.write_text(jsonl.read_text(encoding="utf-8").replace('"m1"', '"x1"'), encoding="utf-8")
+    save(db, "k", rows(msg(6, "six", edit_date=LATER), msg(8, "m8")))
+    mark_deleted(db, [4], NOW)
+    export(db, 5, "Chat", out_root=tmp_path / "a", formats=csv)
+    whole = export(db, 5, "Chat", out_root=tmp_path / "b", formats=csv, full=True)
+    for name in FILES:
+        assert (out / name).read_bytes().replace(b'"x1"', b'"m1"') == (whole / name).read_bytes()
+    assert '"x1"' in jsonl.read_text(encoding="utf-8")  # cut at #3, the place before #4
+    places = db.execute("SELECT id FROM offsets WHERE folder=? ORDER BY id", (str(out),)).fetchall()
+    assert places == [(1,), (3,), (5,), (7,)]
+
+
+def test_files_that_do_not_reach_their_saved_place_are_written_whole(db, tmp_path, monkeypatch):
+    monkeypatch.setattr("tgdump.export.OFFSET_EVERY", 2)
+    save(db, "k", rows(*(msg(i, f"m{i}") for i in range(1, 6))))
+    out = export(db, 5, "Chat", out_root=tmp_path / "a")
+    (out / "messages.txt").write_text("cut short by hand\n", encoding="utf-8")
+    save(db, "k", rows(msg(5, "five", edit_date=LATER)))
+    export(db, 5, "Chat", out_root=tmp_path / "a")
+    whole = export(db, 5, "Chat", out_root=tmp_path / "b", full=True)
+    for name in FILES[:2]:
+        assert (out / name).read_bytes() == (whole / name).read_bytes()
 
 
 def test_reader_gets_deletions_and_earlier_texts(db, tmp_path):
@@ -643,6 +678,38 @@ def test_the_extras_run_together_and_the_chat_is_exported_once_more(home, monkey
     monkeypatch.setattr(fetch, "export_db", lambda *a, **kw: exports.append(1) or real(*a, **kw))
     run(Telegram([day(1, 0)]), options=frozenset({"bio", "who", "files"}))
     assert len(exports) == 2  # the dump's own export, and one for the files the extras found
+
+
+def test_the_export_is_left_to_run_while_the_next_chat_downloads(home, monkeypatch):
+    real, gate = fetch.export_db, threading.Event()
+
+    def slow(*a, **kw):
+        assert gate.wait(5)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(fetch, "export_db", slow)
+
+    async def go():
+        async with fetch.Later() as later:
+            assert await fetch.dump_chat([Telegram([day(1, 0)])], 7, later=later) is None
+            assert list(later.tasks) == [home / "7.sqlite"]  # still writing
+            gate.set()
+        assert not later.tasks
+
+    asyncio.run(go())
+    assert any((home / "out").rglob("messages.jsonl"))
+
+
+def test_an_export_that_fails_later_is_not_lost():
+    async def fails():
+        raise OSError("disk full")
+
+    async def go():
+        async with fetch.Later() as later:
+            later.add("a", fails())
+
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(go())
 
 
 def test_a_public_channel_left_out_of_the_dialogs_is_still_looked_up(home):

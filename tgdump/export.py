@@ -2,6 +2,7 @@
 
 import contextlib
 import csv
+import functools
 import json
 import logging
 
@@ -14,6 +15,7 @@ from .util import size_text, slug, topic_folder
 
 log = logging.getLogger("dump")
 to_json = json.JSONEncoder(ensure_ascii=False).encode  # json.dumps without its setup on every call
+OFFSET_EVERY = 1000  # messages between the saved places in the files; a change rewrites at most this many before it
 
 
 def fields_text(d, skip=("_",)):
@@ -301,6 +303,30 @@ def appendable_since(db, out, titles):
     return max_id
 
 
+def cut_at(db, out, topic, titles, first, formats):
+    """Where a topic whose message `first` changed is written again from: the saved place of a message at or
+    before it, with the files cut there; None when there is none, and the files are written whole."""
+    target = out if topic is None else topic_folder(out, topic, titles)
+    found = db.execute(
+        "SELECT id, jsonl, txt, csv FROM offsets WHERE folder=? AND topic=? AND id <= ? ORDER BY id DESC LIMIT 1",
+        (str(out), topic or 0, first),
+    ).fetchone()
+    if not found:
+        return None
+    start, *at = found
+    paths = [target / "messages.jsonl", target / "messages.txt"]
+    if "csv" in formats:
+        paths.append(target / "messages.csv")
+    at = at[: len(paths)]
+    # a file changed by hand, or written before its csv was asked for, is written whole
+    if None in at or any(not p.is_file() or p.stat().st_size < pos for p, pos in zip(paths, at, strict=True)):
+        return None
+    for p, pos in zip(paths, at, strict=True):
+        with open(p, "r+b") as f:
+            f.truncate(pos)
+    return start
+
+
 def export(
     db,
     chat_id,
@@ -341,28 +367,38 @@ def export(
         )
     )
     if threads:
-        groups = [(None, "", (), "COALESCE(reply_top, reply_to, id), id", "w")]
+        groups = [(None, None)]
     else:
         topic_ids = [t for (t,) in db.execute("SELECT DISTINCT topic_id FROM messages WHERE id > ?", (since or 0,))]
         topic_ids += [t for t in changed if t not in topic_ids]
+        cut = functools.partial(cut_at, db, out, titles=titles, formats=formats)
         groups = [
-            (t, "WHERE topic_id IS ?", (t,), "id", "w")
-            if since is None or t in changed
-            else (t, "WHERE topic_id IS ? AND id > ?", (t, since), "id", "a")
+            (t, None if since is None else cut(topic=t, first=changed[t]) if t in changed else since + 1)
             for t in topic_ids
         ]
-    for t, where, params, order, mode in groups:
+    for t, start in groups:
+        # start: the first message written, after those the files keep; None writes them whole
+        mode = "w" if start is None else "a"
+        where = "" if threads else "WHERE topic_id IS ?" + ("" if start is None else " AND id >= ?")
+        params = () if threads else (t,) if start is None else (t, start)
+        order = "COALESCE(reply_top, reply_to, id), id" if threads else "id"
         # what is said of these messages only: an appending run writes a few of them
-        mine = "" if threads else " AND m.topic_id IS ?" + (" AND m.id > ?" if mode == "a" else "")
+        mine = "" if threads else " AND m.topic_id IS ?" + ("" if start is None else " AND m.id >= ?")
         edits, files, who = (load(db, mine, params) for load in (earlier_texts, saved_files, who_said))
         target = out if t is None else topic_folder(out, t, titles)
         target.mkdir(parents=True, exist_ok=True)
+        key = (str(out), t or 0)
+        if not threads:  # a discussion group is written whole each time, in the order of its threads
+            db.execute(
+                "DELETE FROM offsets WHERE folder=? AND topic=? AND id >= ?", (*key, 0 if start is None else start)
+            )
+        found = []
         with (
             open(target / "messages.jsonl", mode, encoding="utf-8") as fj,
             open(target / "messages.txt", mode, encoding="utf-8") as ft,
             contextlib.ExitStack() as more,
         ):
-            table = None
+            table = fc = None
             if "csv" in formats:
                 # with a byte order mark, which a spreadsheet needs to read the text as UTF-8
                 fc = more.enter_context(open(target / "messages.csv", mode, encoding="utf-8-sig", newline=""))
@@ -370,7 +406,9 @@ def export(
                 if fc.tell() == 0:
                     table.writerow(CSV_COLUMNS)
             current = None
-            for r in db.execute(f"SELECT * FROM messages {where} ORDER BY {order}", params):
+            for n, r in enumerate(db.execute(f"SELECT * FROM messages {where} ORDER BY {order}", params)):
+                if not threads and n % OFFSET_EVERY == 0:
+                    found.append((*key, r[0], fj.tell(), ft.tell(), fc.tell() if fc else None))
                 m = message_dict(cols, r, edits, files, who)
                 if threads:
                     m["thread"] = m["reply_top"] or m["reply_to"] or m["id"]
@@ -382,6 +420,7 @@ def export(
                 ft.write(text_line(m))
                 if table:
                     table.writerow(csv_row(m))
+        db.executemany("INSERT OR REPLACE INTO offsets VALUES(?, ?, ?, ?, ?, ?)", found)
     if "tdesktop" in formats and (groups or not (out / "result.json").exists()):
         out.mkdir(parents=True, exist_ok=True)
         edits, files, who = earlier_texts(db), saved_files(db), who_said(db)  # the whole chat is written

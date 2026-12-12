@@ -76,6 +76,11 @@ CREATE TABLE IF NOT EXISTS edits(
 -- messages changed in place since the last export, so their part of it is written again
 CREATE TABLE IF NOT EXISTS changed(id INTEGER PRIMARY KEY);
 -- the "who" extra: who reacted to a message and who voted in its poll. user_id is an id as in users,
+-- where a message starts in each file of an exported topic (topic 0: a chat without topics), every so many
+-- messages: a change cuts the files there and writes them on, instead of writing them whole
+CREATE TABLE IF NOT EXISTS offsets(
+  folder TEXT, topic INTEGER, id INTEGER, jsonl INTEGER, txt INTEGER, csv INTEGER,
+  PRIMARY KEY(folder, topic, id)) WITHOUT ROWID;
 -- option the answer's place in the poll. asked keeps the counts a message had when it was asked about,
 -- so it is asked again only when they change
 CREATE TABLE IF NOT EXISTS reacted(
@@ -492,7 +497,7 @@ def clear(db):
     db.executescript(
         "DELETE FROM messages; DELETE FROM tasks; DELETE FROM topics; DELETE FROM edits; DELETE FROM changed;"
         "DELETE FROM state; DELETE FROM users; DELETE FROM chat; DELETE FROM files; DELETE FROM reacted;"
-        "DELETE FROM voted; DELETE FROM asked; UPDATE exports SET max_id=-1;"
+        "DELETE FROM voted; DELETE FROM asked; DELETE FROM offsets; UPDATE exports SET max_id=-1;"
     )
 
 

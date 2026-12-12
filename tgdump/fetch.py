@@ -166,6 +166,32 @@ class Takeouts:
         self.declined.update(clients)
 
 
+class Later:
+    """Exports that run while the next chat downloads: writing the files is local work, the download waits on
+    Telegram, so the two overlap. A dump waits for an export of its own database before it starts, and leaving
+    waits for them all."""
+
+    def __init__(self):
+        self.tasks = {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.wait()
+
+    def add(self, key, job):
+        self.tasks[key] = asyncio.create_task(job)
+
+    async def wait(self, key=None):
+        """For the export of this database, or of every one."""
+        keys = list(self.tasks) if key is None else [key] if key in self.tasks else []
+        done = await asyncio.gather(*(self.tasks.pop(k) for k in keys), return_exceptions=True)
+        for r in done:
+            if isinstance(r, BaseException):
+                raise r
+
+
 async def busiest(pairs):
     """The (client, chat) pair whose account sees the most messages in the chat; pairs that fail are skipped."""
     best, most = pairs[0], -1
@@ -330,6 +356,7 @@ async def dump_chat(
     files=None,
     who=True,
     seen=None,
+    later=None,
 ):
     """Download a chat with every client that can see it, then export it.
 
@@ -343,6 +370,8 @@ async def dump_chat(
     who put them.
     `takeouts` (a Takeouts) keeps export mode open for later dumps; without it, it is closed when this one ends.
     `seen` ({client: the chat as its dialogs show it, or None}) spares asking Telegram for the chat again.
+    `later` (a Later) takes the export when nothing after it asks Telegram, so the caller can go on with the
+    next chat while it is written; None is returned then.
     `stats` (a dict) is updated in place for progress display: phase, label, total
     (approximate message count from Telegram), stored, fetched, accounts, and
     work_total/work_left (what is left to scan). Returns the export folder.
@@ -378,6 +407,9 @@ async def dump_chat(
     if not pairs:
         raise ValueError("None of the accounts can access this chat")
     db_path = DATA / f"{pairs[0][1].id}{scope.db_suffix()}.sqlite"
+    if later:
+        # an export of this database still being written; a filter or comments reach into other databases
+        await later.wait(None if scope or "comments" in options else db_path)
     if not isinstance(pairs[0][1], Channel):
         # private chats and basic groups number messages per account, so one account does the whole chat
         pairs = [await saved_copy(pairs, db_path) or await busiest(pairs)]
@@ -600,12 +632,17 @@ async def dump_chat(
         reader="html" in options,
         formats=options,
     )
+    wanted = options if who else options - {"who"}
+    comments = "comments" in options and isinstance(entity, Channel) and entity.broadcast
+    if later is not None and not scope and not wanted & {"bio", "who", "files"} and not comments:
+        later.add(db_path, asyncio.to_thread(export))
+        stats["phase"] = "done"
+        return None
     out = await asyncio.to_thread(export)
     mine = list(zip(plain, (e for _, e in pairs), strict=True))  # the accounts themselves, not in export mode
-    wanted = options if who else options - {"who"}
     await extras(mine, entity, db_path, out, export, now, stats, wanted, files, topics, threads, workers)
 
-    if "comments" in options and isinstance(entity, Channel) and entity.broadcast:
+    if comments:
         await dump_comments(
             clients, client, entity, out, workers, stats, options, scope, takeouts, again, recheck, files
         )
