@@ -2,10 +2,12 @@
 
 import asyncio
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from tgdump import cli, config
+from tgdump.store import open_db, set_chat
 
 
 @pytest.fixture
@@ -70,6 +72,60 @@ def test_several_chats_are_dumped_in_one_run_and_one_failure_does_not_stop_it(ar
     monkeypatch.setattr(sys, "argv", ["tg-chat-dump", "@gone"])
     with pytest.raises(ValueError, match="None of the accounts"):
         asyncio.run(cli.main())
+
+
+@pytest.fixture
+def saved(args, tmp_path, monkeypatch):
+    """Two chats dumped to a data folder of the test's own, one of them with a username."""
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setattr(cli, "DATA", data)
+    monkeypatch.setenv("TG_OUT", str(tmp_path / "out"))
+    for chat_id, info in ((1234567890, {"title": "Garden club"}), (42, {"title": "Some group", "username": "Grp"})):
+        db = open_db(data / f"{chat_id}.sqlite")
+        set_chat(db, info)
+        db.execute("INSERT INTO messages(id, date, text) VALUES(1, '2026-05-13T06:38:53+00:00', 'hi')")
+        db.commit()
+        db.close()
+    return tmp_path / "out"
+
+
+def test_export_only_needs_no_account_for_a_chat_it_has(saved, monkeypatch, caplog):
+    def no_network():
+        raise AssertionError("asked Telegram")
+
+    monkeypatch.setattr(cli, "ensure_api_keys", no_network)
+    monkeypatch.setattr(sys, "argv", ["tg-chat-dump", "--export-only", "--", "-1001234567890", "@grp", "-1009"])
+    with caplog.at_level("INFO", logger="dump"), pytest.raises(SystemExit) as stopped:
+        asyncio.run(cli.main())
+    # a chat never dumped does not stop the others
+    assert stopped.value.code == 1 and "Cannot export -1009: it has not been dumped yet" in caplog.text
+    assert sorted(p.name for p in saved.iterdir()) == ["1234567890_Garden_club", "42_Some_group"]
+
+
+def test_export_only_asks_every_account_about_a_chat_its_dumps_cannot_name(saved, monkeypatch):
+    class Account:
+        def __init__(self, sees):
+            self.sees = sees
+
+        async def disconnect(self):
+            pass
+
+    async def open_accounts():
+        return [Account(False), Account(True)], []
+
+    async def resolve(client, chat):
+        if not client.sees:
+            raise ValueError(f"Cannot find {chat}")
+        return SimpleNamespace(id=42, title="Some group, renamed")
+
+    monkeypatch.setattr(cli, "ensure_api_keys", lambda: None)
+    monkeypatch.setattr(cli, "open_accounts", open_accounts)
+    monkeypatch.setattr(cli, "resolve", resolve)
+    monkeypatch.setattr(cli.utils, "get_display_name", lambda e: e.title)
+    monkeypatch.setattr(sys, "argv", ["tg-chat-dump", "--export-only", "https://t.me/joinchat/abc"])
+    asyncio.run(cli.main())
+    assert [p.name for p in saved.iterdir()] == ["42_Some_group_renamed"]
 
 
 def test_several_chats_are_picked_from_the_search_at_once(monkeypatch, capsys):

@@ -1,10 +1,8 @@
 """A schedule for --update-all, or for some chats only, kept by the system itself: Task Scheduler on Windows,
 cron elsewhere. The chats are kept in the scheduled command itself, after a "--", so nothing else has to agree."""
 
-import contextlib
 import os
 import re
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -13,6 +11,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape, unescape
 
 from .config import DATA
+from .store import find_saved
 
 NAME = "tg-chat-dump update"  # the task in Task Scheduler
 MARK = "# tg-chat-dump update"  # the end of our line in the crontab
@@ -221,21 +220,8 @@ def schedule(when, run=subprocess.run):
 
 def title(chat):
     """The title a dump in data/ keeps for the chat, by id, @username or t.me link; None for one not dumped."""
-    ref = chat.strip()
-    if ref.lstrip("-").isdigit():  # -100 marks a channel or supergroup in Telegram's full form of the id
-        wanted = ref.removeprefix("-100") if ref.startswith("-100") else ref.lstrip("-")
-        paths = [DATA / f"{wanted}.sqlite"]
-    else:
-        wanted = ref.rstrip("/").rsplit("/", 1)[-1].lstrip("@").casefold()
-        paths = sorted(p for p in DATA.glob("*.sqlite") if p.stem.isdigit())
-    for path in paths:
-        if not path.is_file():
-            continue
-        with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(path)) as db:
-            keys = dict(db.execute("SELECT key, value FROM chat WHERE key IN ('title', 'username')"))
-            if path.stem == wanted or (keys.get("username") or "").casefold() == wanted:
-                return keys.get("title") or None
-    return None
+    found = find_saved(DATA, chat)
+    return found[1] if found else None
 
 
 def told(when, chats, will):

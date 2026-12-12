@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from .imports import import_result
 from .schedule import apply as set_schedule
 from .scope import KINDS, Scope, parse_date
 from .search import LIMIT, report
+from .store import find_saved
 from .util import parse_chat
 
 log = logging.getLogger("dump")
@@ -199,6 +201,43 @@ async def update_all(clients, workers, options, takeouts, again=False, recheck=R
         raise SystemExit(1)
 
 
+def export_saved(a, chat, chat_id, title):
+    """--export-only for one chat: its folders written again, whole, from its database."""
+    db_path = DATA / f"{chat_id}{a.scope.db_suffix()}.sqlite"
+    if not db_path.is_file():
+        raise ValueError("it has not been dumped yet")
+    export_db(db_path, chat_id, title, scope=a.scope, full=True, reader="html" in a.options, formats=a.options)
+
+
+def export_offline(a):
+    """--export-only for the chats whose dumps know their id and title, with no account and no network.
+
+    Returns the chats left for Telegram to name, and those that failed; a failed chat does not stop the rest.
+    """
+    left, failed = [], []
+    for chat in a.chats:
+        found = find_saved(DATA, chat)
+        if not found and not isinstance(parse_chat(chat), int) or found and not found[1]:
+            left.append(chat)  # an @username or a title older dumps did not keep
+            continue
+        try:
+            if not found:  # an id names the database itself, so there is none
+                raise ValueError("it has not been dumped yet")
+            export_saved(a, chat, *found)
+        except (ValueError, OSError, sqlite3.Error) as e:
+            log.warning(f"Cannot export {chat}: {e}")
+            failed.append(chat)
+    return left, failed
+
+
+async def look_up(clients, chat):
+    """The chat as the first account that sees it does: any of them may be the only one in it."""
+    for c in clients:
+        with contextlib.suppress(ValueError):
+            return await resolve(c, parse_chat(chat))
+    raise ValueError("none of the accounts can find it")
+
+
 async def main():
     a = parse_args()
     if a.import_path:  # nothing is asked of Telegram, so no keys and no account
@@ -223,6 +262,15 @@ async def main():
         except ValueError as e:
             raise SystemExit(f"--search: {e}") from None
         return
+    failed = []
+    if a.export_only:  # the saved dumps are enough; Telegram is asked only about chats they cannot name
+        if a.out:
+            save_settings({"TG_OUT": str(Path(a.out).expanduser().resolve())})
+        a.chats, failed = export_offline(a)
+        if not a.chats:
+            if failed:
+                raise SystemExit(1)
+            return
     ensure_api_keys()
     if a.out:
         save_settings({"TG_OUT": str(Path(a.out).expanduser().resolve())})
@@ -253,15 +301,18 @@ async def main():
             return
         if a.export_only:
             for chat in a.chats:
-                entity = await resolve(using[0], parse_chat(chat))
-                db_path = DATA / f"{entity.id}{a.scope.db_suffix()}.sqlite"
-                title = utils.get_display_name(entity)
-                how = dict(scope=a.scope, full=True, reader="html" in a.options, formats=a.options)
-                export_db(db_path, entity.id, title, **how)
+                try:
+                    entity = await look_up(using, chat)
+                    export_saved(a, chat, entity.id, utils.get_display_name(entity))
+                except (ValueError, OSError, sqlite3.Error) as e:
+                    log.warning(f"Cannot export {chat}: {e}")
+                    failed.append(chat)
+            if failed:
+                raise SystemExit(1)
             return
-        failed = []
         # export mode is entered once for all the chats; it also covers a channel's comments, dumped right after it
-        async with Takeouts() as takeouts:
+        # a chat's files are written while the next one downloads
+        async with Takeouts() as takeouts, Later() as later:
             for chat in a.chats:
                 try:
                     await dump_chat(
@@ -275,6 +326,7 @@ async def main():
                         again=a.refetch,
                         recheck=a.recheck,
                         files=a.files,
+                        later=later,
                     )
                 except (ValueError, errors.RPCError) as e:
                     if len(a.chats) == 1:

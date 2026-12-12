@@ -1,5 +1,6 @@
 """SQLite storage: the message table, Telegram message -> row, and download planning."""
 
+import contextlib
 import functools
 import json
 import sqlite3
@@ -75,12 +76,12 @@ CREATE TABLE IF NOT EXISTS edits(
   id INTEGER, date TEXT, text TEXT, text_md TEXT, replaced TEXT, PRIMARY KEY(id, date));
 -- messages changed in place since the last export, so their part of it is written again
 CREATE TABLE IF NOT EXISTS changed(id INTEGER PRIMARY KEY);
--- the "who" extra: who reacted to a message and who voted in its poll. user_id is an id as in users,
 -- where a message starts in each file of an exported topic (topic 0: a chat without topics), every so many
 -- messages: a change cuts the files there and writes them on, instead of writing them whole
 CREATE TABLE IF NOT EXISTS offsets(
   folder TEXT, topic INTEGER, id INTEGER, jsonl INTEGER, txt INTEGER, csv INTEGER,
   PRIMARY KEY(folder, topic, id)) WITHOUT ROWID;
+-- the "who" extra: who reacted to a message and who voted in its poll. user_id is an id as in users,
 -- option the answer's place in the poll. asked keeps the counts a message had when it was asked about,
 -- so it is asked again only when they change
 CREATE TABLE IF NOT EXISTS reacted(
@@ -129,6 +130,26 @@ BEGIN
   INSERT INTO changed SELECT old.id WHERE NOT EXISTS (SELECT 1 FROM changed WHERE id = old.id);
 END;
 """
+
+
+def find_saved(data, chat):
+    """A chat dumped to the folder `data`, by id, @username or t.me link, as (its id, the title its dump keeps or
+    None), read from the databases without asking Telegram; None for a chat not dumped there."""
+    ref = str(chat).strip()
+    if ref.lstrip("-").isdigit():  # -100 marks a channel or supergroup in Telegram's full form of the id
+        wanted = ref.removeprefix("-100") if ref.startswith("-100") else ref.lstrip("-")
+        paths = [data / f"{wanted}.sqlite"]
+    else:
+        wanted = ref.rstrip("/").rsplit("/", 1)[-1].lstrip("@").casefold()
+        paths = sorted(p for p in data.glob("*.sqlite") if p.stem.isdigit())
+    for path in paths:
+        if not path.is_file():
+            continue
+        with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(path)) as db:
+            keys = dict(db.execute("SELECT key, value FROM chat WHERE key IN ('title', 'username')"))
+            if path.stem == wanted or (keys.get("username") or "").casefold() == wanted:
+                return int(path.stem), keys.get("title") or None
+    return None
 
 
 def open_db(path):
